@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -192,7 +193,8 @@ class ScreenTranslatorService : AccessibilityService() {
         try {
             val rawText = node.text ?: node.contentDescription
             val text = rawText?.toString()?.trim()
-            if (!text.isNullOrEmpty() && text.length > 1 && !arabicRegex.containsMatchIn(text)) {
+            val isUrlOrPath = text != null && !text.contains(" ") && (text.contains("/") || text.contains(".com"))
+            if (!text.isNullOrEmpty() && text.length > 1 && !isUrlOrPath && !arabicRegex.containsMatchIn(text)) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 if (rect.width() > 15 && rect.height() > 10 && rect.bottom > 0) {
@@ -257,10 +259,11 @@ class ScreenTranslatorService : AccessibilityService() {
 
         val label = TextView(this).apply {
             text = arabicText
-            textSize = 13f
-            gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER_VERTICAL or Gravity.LEFT
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#FF141414"))
+            setBackgroundColor(Color.parseColor("#FF0A0C10"))
             setPadding(12, 4, 12, 4)
             minWidth = bounds.width()
             minHeight = bounds.height()
