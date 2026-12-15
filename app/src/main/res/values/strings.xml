@@ -1,1 +1,5 @@
-
+<resources>
+    <string name="app_name">مترجم الشاشة الحي</string>
+    <string name="service_name">خدمة الترجمة الحية للشاشة</string>
+    <string name="service_description">يقرأ النصوص غير العربية على الشاشة ويترجمها مباشرة للعربية أثناء التصفح والتمرير دون التقاط صور للشاشة.</string>
+</resources>
