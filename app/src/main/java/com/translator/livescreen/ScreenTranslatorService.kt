@@ -15,6 +15,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.LruCache
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -24,6 +25,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.widget.TextViewCompat
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.languageid.LanguageIdentifier
@@ -67,7 +69,7 @@ class ScreenTranslatorService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         try {
-            windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             if (Settings.canDrawOverlays(this)) {
                 setupOverlayContainer()
                 setupFloatingButton()
@@ -93,7 +95,6 @@ class ScreenTranslatorService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         wm.addView(overlayContainer, params)
     }
@@ -204,10 +205,15 @@ class ScreenTranslatorService : AccessibilityService() {
             val currentGen = translationGeneration
 
             overlayContainer?.removeAllViews()
-            for ((originalText, bounds) in nodes.take(50)) {
+            val seen = mutableSetOf<String>()
+
+            for ((originalText, bounds) in nodes.take(45)) {
+                val key = "${bounds.left},${bounds.top},${bounds.width()},${bounds.height()}"
+                if (!seen.add(key)) continue
+
                 val cached = translationCache.get(originalText)
                 if (cached != null) {
-                    if (!cached.equals(originalText, ignoreCase = true)) {
+                    if (isValidArabicTranslation(originalText, cached)) {
                         addOverlayLabel(originalText, cached, bounds)
                     }
                 } else {
@@ -221,16 +227,17 @@ class ScreenTranslatorService : AccessibilityService() {
     private fun collectTextNodes(node: AccessibilityNodeInfo, out: MutableList<Pair<String, Rect>>) {
         try {
             val className = node.className?.toString() ?: ""
-            val isImageOrIcon = className.contains("ImageView", ignoreCase = true) ||
+            val isIgnoredClass = className.contains("ImageView", ignoreCase = true) ||
                 className.contains("ImageButton", ignoreCase = true) ||
-                className.contains("Icon", ignoreCase = true)
+                className.contains("Icon", ignoreCase = true) ||
+                className.contains("EditText", ignoreCase = true)
 
-            if (!isImageOrIcon) {
+            if (!isIgnoredClass) {
                 val rawText = node.text?.toString()?.trim()
                 if (rawText != null && isTranslatableText(rawText)) {
                     val rect = Rect()
                     node.getBoundsInScreen(rect)
-                    if (rect.width() > 15 && rect.height() > 10 && rect.bottom > 0 && rect.right > 0) {
+                    if (rect.width() > 12 && rect.height() > 10 && rect.bottom > 0 && rect.right > 0) {
                         out.add(rawText to rect)
                     }
                 }
@@ -249,9 +256,10 @@ class ScreenTranslatorService : AccessibilityService() {
         if (trimmed.length < 2) return false
         if (arabicRegex.containsMatchIn(trimmed)) return false
 
-        // يجب أن يحتوي على حرفين على الأقل (يستبعد النقاط والأرقام والأقواس والرموز)
-        val letterCount = trimmed.count { it.isLetter() }
-        if (letterCount < 2) return false
+        // يجب أن يوجد حرفان متتاليان على الأقل (يمنع ترجمة النقاط والرموز والأرقام المنفردة)
+        if (!Regex("[A-Za-z\\u00C0-\\u024F\\u0400-\\u04FF]{2,}").containsMatchIn(trimmed)) {
+            return false
+        }
 
         // استبعاد الروابط والمسارات
         if (trimmed.contains("://") || trimmed.startsWith("www.", ignoreCase = true)) return false
@@ -264,22 +272,41 @@ class ScreenTranslatorService : AccessibilityService() {
                 )
         ) return false
 
-        // استبعاد المعرفات مثل helal-222 أو build.yml أو LiveTranslator
+        // استبعاد أسماء الملفات مثل build.yml
+        if (Regex("\\.(yml|yaml|kt|java|xml|gradle|kts|md|txt|zip|apk|json|so|png|jpg)$", RegexOption.IGNORE_CASE)
+                .containsMatchIn(trimmed)
+        ) return false
+
+        // استبعاد المعرفات والأرقام مثل helal-222 أو ad21ce6
         if (!trimmed.contains(" ")) {
             if (trimmed.any { it.isDigit() } &&
                 (trimmed.contains("-") || trimmed.contains("_") || trimmed.contains("."))
             ) {
                 return false
             }
+            if (Regex("^[0-9a-f]{6,}$", RegexOption.IGNORE_CASE).matches(trimmed)) {
+                return false
+            }
             if (Regex("^[a-z]+[A-Z][A-Za-z0-9]*$").matches(trimmed)) {
+                return false
+            }
+            if (Regex("^[A-Z]{2,4}$").matches(trimmed)) {
                 return false
             }
         }
 
         // تنظيف الرموز ومسافات والتأكد من بقاء حرفين على الأقل
-        val cleaned = trimmed.replace(Regex("[\\s\\p{Punct}\\p{S}]+"), "")
+        val cleaned = trimmed.replace(Regex("[\\s\\p{Punct}\\p{S}\\d]+"), "")
         if (cleaned.length < 2) return false
 
+        return true
+    }
+
+    private fun isValidArabicTranslation(original: String, translated: String): Boolean {
+        val t = translated.trim()
+        if (t.isEmpty()) return false
+        if (t.equals(original.trim(), ignoreCase = true)) return false
+        if (!arabicRegex.containsMatchIn(t)) return false
         return true
     }
 
@@ -323,7 +350,7 @@ class ScreenTranslatorService : AccessibilityService() {
                         handler.post {
                             if (isTranslating && gen == translationGeneration) {
                                 translationCache.put(text, translated)
-                                if (!translated.equals(text, ignoreCase = true)) {
+                                if (isValidArabicTranslation(text, translated)) {
                                     addOverlayLabel(text, translated, bounds)
                                 }
                             }
@@ -375,7 +402,7 @@ class ScreenTranslatorService : AccessibilityService() {
                                 .addOnSuccessListener { translated ->
                                     if (isTranslating && gen == translationGeneration) {
                                         translationCache.put(text, translated)
-                                        if (!translated.equals(text, ignoreCase = true)) {
+                                        if (isValidArabicTranslation(text, translated)) {
                                             addOverlayLabel(text, translated, bounds)
                                         }
                                     }
@@ -395,68 +422,81 @@ class ScreenTranslatorService : AccessibilityService() {
         val screenWidth = resources.displayMetrics.widthPixels
         val heightDp = bounds.height() / density
         val widthDp = bounds.width() / density
-        val screenWidthDp = screenWidth / density
 
-        // تمييز أيقونة التطبيق مع اسمها في الشاشة الرئيسية (BubbleTextView)
-        val isTallElement = heightDp > 50f &&
-            heightDp >= widthDp * 0.7f &&
-            widthDp < screenWidthDp * 0.6f
+        // تمييز أيقونة التطبيق مع اسمها في الشاشة الرئيسية
+        val isIconWithLabel = heightDp in 48f..130f &&
+            widthDp <= 140f &&
+            heightDp >= widthDp * 0.85f
 
-        // إذا كان النص يمتد بعرض الشاشة (match_parent) نحسب عرض النص الإنجليزي الفعلي
-        val isWideSingleLine = !isTallElement && bounds.width() >= screenWidth * 0.5 && heightDp <= 32f
-        val coverWidth = if (isWideSingleLine) {
-            val estimatedTextSizePx = (heightDp * 0.58f * density).coerceIn(10f * density, 20f * density)
-            val paint = Paint().apply {
-                textSize = estimatedTextSizePx
-                typeface = Typeface.DEFAULT_BOLD
+        // تمييز النصوص الممتدة بعرض الشاشة (مثل القوائم أو الفقرات)
+        val isWideRow = !isIconWithLabel && bounds.width() >= screenWidth * 0.55f && heightDp <= 32f
+
+        val coverWidth = when {
+            isIconWithLabel -> bounds.width()
+            isWideRow -> {
+                val paint = Paint().apply {
+                    textSize = (heightDp * 0.58f * density).coerceIn(10f * density, 18f * density)
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                val measured = paint.measureText(originalText).toInt() + (16 * density).toInt()
+                measured.coerceIn((36 * density).toInt(), bounds.width())
             }
-            val measured = paint.measureText(originalText).toInt() + (16 * density).toInt()
-            measured.coerceIn((40 * density).toInt(), bounds.width())
-        } else {
-            bounds.width()
+            else -> bounds.width()
         }
 
-        val labelHeightPx = (20 * density).toInt()
-        val rawTop = if (isTallElement) {
-            (bounds.bottom - labelHeightPx - (2 * density).toInt()).coerceAtLeast(bounds.top)
+        val stripHeight = if (isIconWithLabel) {
+            (18 * density).toInt().coerceAtMost(bounds.height())
+        } else {
+            bounds.height().coerceAtLeast((18 * density).toInt())
+        }
+
+        val rawTop = if (isIconWithLabel) {
+            (bounds.bottom - stripHeight - (2 * density).toInt()).coerceAtLeast(bounds.top)
         } else {
             bounds.top
         }
 
-        val leftMargin = (bounds.left - loc[0]).coerceAtLeast(0)
-        val topMargin = (rawTop - loc[1]).coerceAtLeast(0)
-        val maxAvailableWidth = (screenWidth - leftMargin - (8 * density).toInt()).coerceAtLeast(bounds.width())
+        val marginLeft = (bounds.left - loc[0]).coerceAtLeast(0)
+        val marginTop = (rawTop - loc[1]).coerceAtLeast(0)
+        val maxAvailableWidth = (screenWidth - marginLeft - (6 * density).toInt()).coerceAtLeast(coverWidth)
 
         val label = TextView(this).apply {
             text = arabicText
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            gravity = if (isTallElement) {
+            gravity = if (isIconWithLabel) {
                 Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
             } else {
                 Gravity.CENTER_VERTICAL or Gravity.LEFT
             }
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#F2000000"))
-            setPadding((6 * density).toInt(), 3, (6 * density).toInt(), 3)
-            maxLines = 2
+            setBackgroundColor(Color.parseColor("#FF000000"))
+            setPadding((6 * density).toInt(), 2, (6 * density).toInt(), 2)
+            maxLines = if (isIconWithLabel) 1 else 3
             ellipsize = TextUtils.TruncateAt.END
             minWidth = coverWidth
-            minHeight = if (isTallElement) labelHeightPx else bounds.height()
-            maxWidth = if (isTallElement) {
-                (bounds.width() + (16 * density).toInt()).coerceAtMost(maxAvailableWidth)
+            minHeight = stripHeight
+            maxWidth = if (isIconWithLabel) {
+                (bounds.width() + (20 * density).toInt()).coerceAtMost(maxAvailableWidth)
             } else {
                 maxAvailableWidth
             }
+            TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                this,
+                9,
+                13,
+                1,
+                TypedValue.COMPLEX_UNIT_SP
+            )
         }
 
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            if (isTallElement) labelHeightPx else FrameLayout.LayoutParams.WRAP_CONTENT,
+            if (isIconWithLabel) stripHeight else FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.LEFT
         ).apply {
-            leftMargin = leftMargin
-            topMargin = topMargin
+            this.leftMargin = marginLeft
+            this.topMargin = marginTop
         }
         container.addView(label, params)
     }
