@@ -202,8 +202,9 @@ class ScreenTranslatorService : AccessibilityService() {
         try {
             val rawText = node.text ?: node.contentDescription
             val text = rawText?.toString()?.trim()
+            val hasLetters = text != null && text.any { it.isLetter() }
             val isUrlOrPath = text != null && !text.contains(" ") && (text.contains("/") || text.contains(".com"))
-            if (!text.isNullOrEmpty() && text.length > 1 && !isUrlOrPath && !arabicRegex.containsMatchIn(text)) {
+            if (hasLetters && text!!.length > 1 && !isUrlOrPath && !arabicRegex.containsMatchIn(text)) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 if (rect.width() > 15 && rect.height() > 10 && rect.bottom > 0) {
@@ -322,17 +323,18 @@ class ScreenTranslatorService : AccessibilityService() {
         val loc = IntArray(2)
         container.getLocationOnScreen(loc)
 
+        val isTallElement = bounds.height() > 110
+        val rawTop = if (isTallElement) (bounds.bottom - 56) else bounds.top
+
         val label = TextView(this).apply {
             text = arabicText
-            textSize = 13.5f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER_VERTICAL or Gravity.LEFT
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#FF0A0C10"))
-            setPadding(12, 4, 12, 4)
-            minWidth = bounds.width()
-            minHeight = bounds.height()
-            maxWidth = (bounds.width() + 120).coerceAtLeast(260)
+            setPadding(10, 3, 10, 3)
+            maxWidth = (bounds.width() + 120).coerceAtLeast(240)
         }
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -340,7 +342,7 @@ class ScreenTranslatorService : AccessibilityService() {
             Gravity.TOP or Gravity.LEFT
         ).apply {
             leftMargin = (bounds.left - loc[0]).coerceAtLeast(0)
-            topMargin = (bounds.top - loc[1]).coerceAtLeast(0)
+            topMargin = (rawTop - loc[1]).coerceAtLeast(0)
         }
         container.addView(label, params)
     }
