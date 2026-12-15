@@ -1,10 +1,13 @@
 package com.translator.livescreen
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -25,6 +28,11 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.Executors
 
 class ScreenTranslatorService : AccessibilityService() {
 
@@ -36,6 +44,7 @@ class ScreenTranslatorService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var translateRunnable: Runnable? = null
+    private val networkExecutor = Executors.newFixedThreadPool(4)
 
     private val languageIdentifier: LanguageIdentifier by lazy {
         LanguageIdentification.getClient()
@@ -182,7 +191,7 @@ class ScreenTranslatorService : AccessibilityService() {
                 if (cached != null) {
                     addOverlayLabel(cached, bounds)
                 } else {
-                    identifyAndTranslate(originalText, bounds)
+                    translateHybrid(originalText, bounds)
                 }
             }
         } catch (_: Exception) {
@@ -209,7 +218,63 @@ class ScreenTranslatorService : AccessibilityService() {
         }
     }
 
-    private fun identifyAndTranslate(text: String, bounds: Rect) {
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun translateHybrid(text: String, bounds: Rect) {
+        if (!isNetworkAvailable()) {
+            identifyAndTranslateOffline(text, bounds)
+            return
+        }
+
+        networkExecutor.execute {
+            try {
+                val encoded = URLEncoder.encode(text, "UTF-8")
+                val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q=$encoded")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                    connectTimeout = 2000
+                    readTimeout = 2000
+                }
+
+                if (conn.responseCode == 200) {
+                    val response = conn.inputStream.bufferedReader().use { it.readText() }
+                    val jsonArray = JSONArray(response).getJSONArray(0)
+                    val sb = StringBuilder()
+                    for (i in 0 until jsonArray.length()) {
+                        sb.append(jsonArray.getJSONArray(i).getString(0))
+                    }
+                    val translated = sb.toString().trim()
+                    if (translated.isNotEmpty() && isTranslating) {
+                        handler.post {
+                            if (isTranslating) {
+                                translationCache.put(text, translated)
+                                addOverlayLabel(translated, bounds)
+                            }
+                        }
+                        return@execute
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            handler.post {
+                if (isTranslating) {
+                    identifyAndTranslateOffline(text, bounds)
+                }
+            }
+        }
+    }
+
+    private fun identifyAndTranslateOffline(text: String, bounds: Rect) {
         try {
             languageIdentifier.identifyPossibleLanguages(text)
                 .addOnSuccessListener { languages ->
@@ -233,7 +298,7 @@ class ScreenTranslatorService : AccessibilityService() {
 
                     if (!isDownloadingModel) {
                         isDownloadingModel = true
-                        Toast.makeText(this, "جاري تجهيز قاموس اللغة لأول مرة...", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "جاري تجهيز قاموس اللغة للعمل بدون إنترنت...", Toast.LENGTH_SHORT).show()
                     }
 
                     val conditions = DownloadConditions.Builder().build()
@@ -291,6 +356,7 @@ class ScreenTranslatorService : AccessibilityService() {
             floatingButton?.let { windowManager?.removeView(it) }
             overlayContainer?.let { windowManager?.removeView(it) }
             translators.values.forEach { it.close() }
+            networkExecutor.shutdownNow()
         } catch (_: Exception) {
         }
     }
