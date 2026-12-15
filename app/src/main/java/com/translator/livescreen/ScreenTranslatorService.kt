@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -57,7 +58,9 @@ class ScreenTranslatorService : AccessibilityService() {
 
     private fun setupOverlayContainer() {
         val wm = windowManager ?: return
-        overlayContainer = FrameLayout(this)
+        overlayContainer = FrameLayout(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -89,7 +92,7 @@ class ScreenTranslatorService : AccessibilityService() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             x = 40
             y = 300
         }
@@ -255,7 +258,7 @@ class ScreenTranslatorService : AccessibilityService() {
         val label = TextView(this).apply {
             text = arabicText
             textSize = 13f
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#FF141414"))
             setPadding(12, 4, 12, 4)
@@ -265,7 +268,8 @@ class ScreenTranslatorService : AccessibilityService() {
         }
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.LEFT
         ).apply {
             leftMargin = (bounds.left - loc[0]).coerceAtLeast(0)
             topMargin = (bounds.top - loc[1]).coerceAtLeast(0)
