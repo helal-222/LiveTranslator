@@ -3,14 +3,17 @@ package com.translator.livescreen
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
@@ -41,6 +44,7 @@ class ScreenTranslatorService : AccessibilityService() {
     private var overlayContainer: FrameLayout? = null
     private var isTranslating = false
     private var isDownloadingModel = false
+    private var translationGeneration = 0
 
     private val handler = Handler(Looper.getMainLooper())
     private var translateRunnable: Runnable? = null
@@ -52,6 +56,13 @@ class ScreenTranslatorService : AccessibilityService() {
     private val translators = mutableMapOf<String, Translator>()
     private val translationCache = LruCache<String, String>(500)
     private val arabicRegex = Regex("[\\u0600-\\u06FF]")
+
+    private val overlayWindowType: Int
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -74,13 +85,16 @@ class ScreenTranslatorService : AccessibilityService() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayWindowType,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
         wm.addView(overlayContainer, params)
     }
 
@@ -98,7 +112,7 @@ class ScreenTranslatorService : AccessibilityService() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayWindowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -150,6 +164,7 @@ class ScreenTranslatorService : AccessibilityService() {
 
     private fun toggleTranslation() {
         isTranslating = !isTranslating
+        translationGeneration++
         floatingButton?.apply {
             if (isTranslating) {
                 text = "إيقاف"
@@ -185,13 +200,18 @@ class ScreenTranslatorService : AccessibilityService() {
 
             if (nodes.isEmpty()) return
 
+            translationGeneration++
+            val currentGen = translationGeneration
+
             overlayContainer?.removeAllViews()
-            for ((originalText, bounds) in nodes.take(30)) {
+            for ((originalText, bounds) in nodes.take(50)) {
                 val cached = translationCache.get(originalText)
                 if (cached != null) {
-                    addOverlayLabel(cached, bounds)
+                    if (!cached.equals(originalText, ignoreCase = true)) {
+                        addOverlayLabel(originalText, cached, bounds)
+                    }
                 } else {
-                    translateHybrid(originalText, bounds)
+                    translateHybrid(originalText, bounds, currentGen)
                 }
             }
         } catch (_: Exception) {
@@ -200,23 +220,67 @@ class ScreenTranslatorService : AccessibilityService() {
 
     private fun collectTextNodes(node: AccessibilityNodeInfo, out: MutableList<Pair<String, Rect>>) {
         try {
-            val rawText = node.text ?: node.contentDescription
-            val text = rawText?.toString()?.trim()
-            val hasLetters = text != null && text.any { it.isLetter() }
-            val isUrlOrPath = text != null && !text.contains(" ") && (text.contains("/") || text.contains(".com"))
-            if (hasLetters && text!!.length > 1 && !isUrlOrPath && !arabicRegex.containsMatchIn(text)) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                if (rect.width() > 15 && rect.height() > 10 && rect.bottom > 0) {
-                    out.add(text to rect)
+            val className = node.className?.toString() ?: ""
+            val isImageOrIcon = className.contains("ImageView", ignoreCase = true) ||
+                className.contains("ImageButton", ignoreCase = true) ||
+                className.contains("Icon", ignoreCase = true)
+
+            if (!isImageOrIcon) {
+                val rawText = node.text?.toString()?.trim()
+                if (rawText != null && isTranslatableText(rawText)) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.width() > 15 && rect.height() > 10 && rect.bottom > 0 && rect.right > 0) {
+                        out.add(rawText to rect)
+                    }
                 }
             }
+
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
                 collectTextNodes(child, out)
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun isTranslatableText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length < 2) return false
+        if (arabicRegex.containsMatchIn(trimmed)) return false
+
+        // يجب أن يحتوي على حرفين على الأقل (يستبعد النقاط والأرقام والأقواس والرموز)
+        val letterCount = trimmed.count { it.isLetter() }
+        if (letterCount < 2) return false
+
+        // استبعاد الروابط والمسارات
+        if (trimmed.contains("://") || trimmed.startsWith("www.", ignoreCase = true)) return false
+        if (!trimmed.contains(" ") && (
+                trimmed.contains("/") ||
+                    trimmed.contains(".com", ignoreCase = true) ||
+                    trimmed.contains(".org", ignoreCase = true) ||
+                    trimmed.contains(".net", ignoreCase = true) ||
+                    trimmed.contains("@")
+                )
+        ) return false
+
+        // استبعاد المعرفات مثل helal-222 أو build.yml أو LiveTranslator
+        if (!trimmed.contains(" ")) {
+            if (trimmed.any { it.isDigit() } &&
+                (trimmed.contains("-") || trimmed.contains("_") || trimmed.contains("."))
+            ) {
+                return false
+            }
+            if (Regex("^[a-z]+[A-Z][A-Za-z0-9]*$").matches(trimmed)) {
+                return false
+            }
+        }
+
+        // تنظيف الرموز ومسافات والتأكد من بقاء حرفين على الأقل
+        val cleaned = trimmed.replace(Regex("[\\s\\p{Punct}\\p{S}]+"), "")
+        if (cleaned.length < 2) return false
+
+        return true
     }
 
     private fun isNetworkAvailable(): Boolean {
@@ -230,9 +294,9 @@ class ScreenTranslatorService : AccessibilityService() {
         }
     }
 
-    private fun translateHybrid(text: String, bounds: Rect) {
+    private fun translateHybrid(text: String, bounds: Rect, gen: Int) {
         if (!isNetworkAvailable()) {
-            identifyAndTranslateOffline(text, bounds)
+            identifyAndTranslateOffline(text, bounds, gen)
             return
         }
 
@@ -255,11 +319,13 @@ class ScreenTranslatorService : AccessibilityService() {
                         sb.append(jsonArray.getJSONArray(i).getString(0))
                     }
                     val translated = sb.toString().trim()
-                    if (translated.isNotEmpty() && isTranslating) {
+                    if (translated.isNotEmpty()) {
                         handler.post {
-                            if (isTranslating) {
+                            if (isTranslating && gen == translationGeneration) {
                                 translationCache.put(text, translated)
-                                addOverlayLabel(translated, bounds)
+                                if (!translated.equals(text, ignoreCase = true)) {
+                                    addOverlayLabel(text, translated, bounds)
+                                }
                             }
                         }
                         return@execute
@@ -268,18 +334,18 @@ class ScreenTranslatorService : AccessibilityService() {
             } catch (_: Exception) {
             }
             handler.post {
-                if (isTranslating) {
-                    identifyAndTranslateOffline(text, bounds)
+                if (isTranslating && gen == translationGeneration) {
+                    identifyAndTranslateOffline(text, bounds, gen)
                 }
             }
         }
     }
 
-    private fun identifyAndTranslateOffline(text: String, bounds: Rect) {
+    private fun identifyAndTranslateOffline(text: String, bounds: Rect, gen: Int) {
         try {
             languageIdentifier.identifyPossibleLanguages(text)
                 .addOnSuccessListener { languages ->
-                    if (!isTranslating) return@addOnSuccessListener
+                    if (!isTranslating || gen != translationGeneration) return@addOnSuccessListener
                     val top = languages.firstOrNull()
                     val finalCode = if (top != null && top.confidence >= 0.75f && top.languageTag != "und") {
                         top.languageTag
@@ -307,9 +373,11 @@ class ScreenTranslatorService : AccessibilityService() {
                         .addOnSuccessListener {
                             translator.translate(text)
                                 .addOnSuccessListener { translated ->
-                                    if (isTranslating) {
+                                    if (isTranslating && gen == translationGeneration) {
                                         translationCache.put(text, translated)
-                                        addOverlayLabel(translated, bounds)
+                                        if (!translated.equals(text, ignoreCase = true)) {
+                                            addOverlayLabel(text, translated, bounds)
+                                        }
                                     }
                                 }
                         }
@@ -318,37 +386,84 @@ class ScreenTranslatorService : AccessibilityService() {
         }
     }
 
-    private fun addOverlayLabel(arabicText: String, bounds: Rect) {
+    private fun addOverlayLabel(originalText: String, arabicText: String, bounds: Rect) {
         val container = overlayContainer ?: return
         val loc = IntArray(2)
         container.getLocationOnScreen(loc)
 
-        val isTallElement = bounds.height() > 110
-        val rawTop = if (isTallElement) (bounds.bottom - 56) else bounds.top
+        val density = resources.displayMetrics.density
+        val screenWidth = resources.displayMetrics.widthPixels
+        val heightDp = bounds.height() / density
+        val widthDp = bounds.width() / density
+        val screenWidthDp = screenWidth / density
+
+        // تمييز أيقونة التطبيق مع اسمها في الشاشة الرئيسية (BubbleTextView)
+        val isTallElement = heightDp > 50f &&
+            heightDp >= widthDp * 0.7f &&
+            widthDp < screenWidthDp * 0.6f
+
+        // إذا كان النص يمتد بعرض الشاشة (match_parent) نحسب عرض النص الإنجليزي الفعلي
+        val isWideSingleLine = !isTallElement && bounds.width() >= screenWidth * 0.5 && heightDp <= 32f
+        val coverWidth = if (isWideSingleLine) {
+            val estimatedTextSizePx = (heightDp * 0.58f * density).coerceIn(10f * density, 20f * density)
+            val paint = Paint().apply {
+                textSize = estimatedTextSizePx
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val measured = paint.measureText(originalText).toInt() + (16 * density).toInt()
+            measured.coerceIn((40 * density).toInt(), bounds.width())
+        } else {
+            bounds.width()
+        }
+
+        val labelHeightPx = (20 * density).toInt()
+        val rawTop = if (isTallElement) {
+            (bounds.bottom - labelHeightPx - (2 * density).toInt()).coerceAtLeast(bounds.top)
+        } else {
+            bounds.top
+        }
+
+        val leftMargin = (bounds.left - loc[0]).coerceAtLeast(0)
+        val topMargin = (rawTop - loc[1]).coerceAtLeast(0)
+        val maxAvailableWidth = (screenWidth - leftMargin - (8 * density).toInt()).coerceAtLeast(bounds.width())
 
         val label = TextView(this).apply {
             text = arabicText
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER_VERTICAL or Gravity.LEFT
+            gravity = if (isTallElement) {
+                Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
+            } else {
+                Gravity.CENTER_VERTICAL or Gravity.LEFT
+            }
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#FF0A0C10"))
-            setPadding(10, 3, 10, 3)
-            maxWidth = (bounds.width() + 120).coerceAtLeast(240)
+            setBackgroundColor(Color.parseColor("#F2000000"))
+            setPadding((6 * density).toInt(), 3, (6 * density).toInt(), 3)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = coverWidth
+            minHeight = if (isTallElement) labelHeightPx else bounds.height()
+            maxWidth = if (isTallElement) {
+                (bounds.width() + (16 * density).toInt()).coerceAtMost(maxAvailableWidth)
+            } else {
+                maxAvailableWidth
+            }
         }
+
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
+            if (isTallElement) labelHeightPx else FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.LEFT
         ).apply {
-            leftMargin = (bounds.left - loc[0]).coerceAtLeast(0)
-            topMargin = (rawTop - loc[1]).coerceAtLeast(0)
+            leftMargin = leftMargin
+            topMargin = topMargin
         }
         container.addView(label, params)
     }
 
     override fun onInterrupt() {
         isTranslating = false
+        translationGeneration++
         overlayContainer?.removeAllViews()
     }
 
