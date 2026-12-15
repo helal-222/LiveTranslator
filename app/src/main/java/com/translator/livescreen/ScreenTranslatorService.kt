@@ -141,7 +141,6 @@ class ScreenTranslatorService : AccessibilityService() {
             if (isTranslating) {
                 text = "إيقاف"
                 setBackgroundColor(Color.parseColor("#CCE53935"))
-                Toast.makeText(this@ScreenTranslatorService, "جاري فحص وترجمة الشاشة...", Toast.LENGTH_SHORT).show()
                 scheduleTranslate()
             } else {
                 text = "ترجمة"
@@ -167,22 +166,14 @@ class ScreenTranslatorService : AccessibilityService() {
     private fun performLiveTranslation() {
         if (!isTranslating) return
         try {
-            val root = rootInActiveWindow
-            if (root == null) {
-                Toast.makeText(this, "تعذر الوصول لمحتوى هذه الشاشة", Toast.LENGTH_SHORT).show()
-                return
-            }
-
+            val root = rootInActiveWindow ?: return
             val nodes = mutableListOf<Pair<String, Rect>>()
             collectTextNodes(root, nodes)
 
-            if (nodes.isEmpty()) {
-                Toast.makeText(this, "لم يتم العثور على نصوص أجنبية ظاهرة", Toast.LENGTH_SHORT).show()
-                return
-            }
+            if (nodes.isEmpty()) return
 
             overlayContainer?.removeAllViews()
-            for ((originalText, bounds) in nodes.take(25)) {
+            for ((originalText, bounds) in nodes.take(30)) {
                 val cached = translationCache.get(originalText)
                 if (cached != null) {
                     addOverlayLabel(cached, bounds)
@@ -190,8 +181,7 @@ class ScreenTranslatorService : AccessibilityService() {
                     identifyAndTranslate(originalText, bounds)
                 }
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "تنبيه: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
         }
     }
 
@@ -216,10 +206,15 @@ class ScreenTranslatorService : AccessibilityService() {
 
     private fun identifyAndTranslate(text: String, bounds: Rect) {
         try {
-            languageIdentifier.identifyLanguage(text)
-                .addOnSuccessListener { langCode ->
+            languageIdentifier.identifyPossibleLanguages(text)
+                .addOnSuccessListener { languages ->
                     if (!isTranslating) return@addOnSuccessListener
-                    val finalCode = if (langCode == "und") "en" else langCode
+                    val top = languages.firstOrNull()
+                    val finalCode = if (top != null && top.confidence >= 0.75f && top.languageTag != "und") {
+                        top.languageTag
+                    } else {
+                        "en"
+                    }
                     val sourceLang = TranslateLanguage.fromLanguageTag(finalCode) ?: return@addOnSuccessListener
                     if (sourceLang == TranslateLanguage.ARABIC) return@addOnSuccessListener
 
@@ -233,7 +228,7 @@ class ScreenTranslatorService : AccessibilityService() {
 
                     if (!isDownloadingModel) {
                         isDownloadingModel = true
-                        Toast.makeText(this, "جاري تجهيز الترجمة (قد يستغرق لحظات لأول مرة)...", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "جاري تجهيز قاموس اللغة لأول مرة...", Toast.LENGTH_SHORT).show()
                     }
 
                     val conditions = DownloadConditions.Builder().build()
@@ -247,34 +242,33 @@ class ScreenTranslatorService : AccessibilityService() {
                                     }
                                 }
                         }
-                        .addOnFailureListener { e ->
-                            Toast.makeText(this, "فشل تحميل ملف اللغة: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-                        }
                 }
-                .addOnFailureListener { e ->
-                    Toast.makeText(this, "تعذر تحديد اللغة: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-                }
-        } catch (e: Exception) {
-            Toast.makeText(this, "خطأ في الترجمة: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
         }
     }
 
     private fun addOverlayLabel(arabicText: String, bounds: Rect) {
         val container = overlayContainer ?: return
+        val loc = IntArray(2)
+        container.getLocationOnScreen(loc)
+
         val label = TextView(this).apply {
             text = arabicText
-            textSize = 12f
+            textSize = 13f
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#E6121212"))
-            setPadding(10, 4, 10, 4)
-            maxWidth = bounds.width().coerceAtLeast(220)
+            setBackgroundColor(Color.parseColor("#FF141414"))
+            setPadding(12, 4, 12, 4)
+            minWidth = bounds.width()
+            minHeight = bounds.height()
+            maxWidth = (bounds.width() + 120).coerceAtLeast(260)
         }
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
-            leftMargin = bounds.left.coerceAtLeast(0)
-            topMargin = bounds.top.coerceAtLeast(0)
+            leftMargin = (bounds.left - loc[0]).coerceAtLeast(0)
+            topMargin = (bounds.top - loc[1]).coerceAtLeast(0)
         }
         container.addView(label, params)
     }
